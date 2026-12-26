@@ -266,40 +266,76 @@ func TestRaceHTTPToolPreservesCommittedAttemptsOnPartialRecorderFailure(t *testi
 	}
 }
 
+
 func TestRawHTTPToolIncompleteReadReturnsErrorAndStoresIncomplete(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
-		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort")
+
+		// Read the HTTP request without waiting for TCP EOF.
+		// The client does not need to half-close an empty GET request.
+		reader := bufio.NewReader(conn)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+
+		// Deliberately advertise a longer body than we send.
+		_, _ = io.WriteString(
+			conn,
+			"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort",
+		)
 	}()
+
 	rec := &fakeWireRecorder{}
 	ctx := wireTestContext("7", []string{"127.0.0.1/32"}, rec)
 	tool := NewToolSet(nil, "worker").rawHTTPTool()
-	in, _ := json.Marshal(map[string]any{"url": "http://" + ln.Addr().String() + "/partial"})
+	in, _ := json.Marshal(map[string]any{
+		"url": "http://" + ln.Addr().String() + "/partial",
+	})
+
 	res, err := tool.Call(ctx, in, &actool.ToolContext{})
 	if err != nil || !res.IsError {
-		t.Fatalf("incomplete read should be an error result: err=%v isError=%v res=%s", err, res.IsError, res.Flatten())
+		t.Fatalf(
+			"incomplete read should be an error result: err=%v isError=%v res=%s",
+			err,
+			res.IsError,
+			res.Flatten(),
+		)
 	}
+
 	var out map[string]any
 	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
 		t.Fatalf("diagnostic JSON lost: %q (%v)", res.Flatten(), err)
 	}
-	if out["truncated"] != true || out["body"] != "short" || out["status"] != float64(200) {
+
+	if out["truncated"] != true ||
+		out["body"] != "short" ||
+		out["status"] != float64(200) {
 		t.Fatalf("diagnostic fields = %+v", out)
 	}
-	if len(rec.exchanges) != 1 || !rec.exchanges[0].Incomplete || rec.exchanges[0].Error != "response truncated" {
+
+	if len(rec.exchanges) != 1 ||
+		!rec.exchanges[0].Incomplete ||
+		rec.exchanges[0].Error != "response truncated" {
 		t.Fatalf("recorded exchange = %+v", rec.exchanges)
 	}
 }
+
 
 func TestRaceHTTPToolTruncatedAttemptIsErrorAndReported(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

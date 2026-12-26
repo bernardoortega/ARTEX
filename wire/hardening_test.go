@@ -44,7 +44,9 @@ func TestRawHTTPInterimResponseAndFraming(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		if _, err := readRawTestRequest(conn); err != nil {
+			return
+		}
 		_, _ = io.WriteString(conn, "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 	}()
 	res, err := DoRawHTTP(context.Background(), RawHTTPRequest{URL: "http://" + ln.Addr().String() + "/"}, (&net.Dialer{}).DialContext)
@@ -128,11 +130,18 @@ func TestRawHTTPTimeoutBeforeDialAndCancelInterrupts(t *testing.T) {
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) { defer c.Close(); _, _ = io.Copy(io.Discard, c); time.Sleep(5 * time.Second) }(conn)
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(io.Discard, c)
+				time.Sleep(5 * time.Second)
+			}(conn)
 		}
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
 	start = time.Now()
 	_, err = DoRawHTTP(ctx, RawHTTPRequest{URL: "http://" + ln.Addr().String() + "/", TimeoutMS: 5000}, (&net.Dialer{}).DialContext)
 	if err == nil || time.Since(start) > 2*time.Second {
@@ -238,7 +247,9 @@ func TestRawHTTPStrictContentLengthAndHeadLimit(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		if _, err := readRawTestRequest(conn); err != nil {
+			return
+		}
 		head := "HTTP/1.1 200 OK\r\nX-Big: " + strings.Repeat("a", maxRawHeadBytes) + "\r\n\r\n"
 		_, _ = io.WriteString(conn, head)
 	}()
@@ -259,7 +270,9 @@ func TestRawHTTPStrictContentLengthAndHeadLimit(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.ReadAll(conn)
+		if _, err := readRawTestRequest(conn); err != nil {
+			return
+		}
 		_, _ = io.WriteString(conn, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(bigBody), bigBody))
 	}()
 	res, err = DoRawHTTP(context.Background(), RawHTTPRequest{URL: "http://" + ln2.Addr().String() + "/"}, (&net.Dialer{}).DialContext)
@@ -282,7 +295,9 @@ func TestRawHTTPCancellationAndPartialTimeout(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				_, _ = io.ReadAll(c)
+				if _, err := readRawTestRequest(c); err != nil {
+					return
+				}
 				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
 				time.Sleep(5 * time.Second)
 			}(conn)
@@ -436,8 +451,10 @@ func TestRawHTTPResponseLostKeepsSendProgress(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_, _ = io.ReadAll(conn)
-		conn.Close()
+		defer conn.Close()
+		if _, err := readRawTestRequest(conn); err != nil {
+			return
+		}
 	}()
 	res, err := DoRawHTTP(context.Background(), RawHTTPRequest{URL: "http://" + ln.Addr().String() + "/"}, (&net.Dialer{}).DialContext)
 	if err == nil || !res.MaybeSent || res.RequestBytesSent <= 0 {
@@ -447,7 +464,10 @@ func TestRawHTTPResponseLostKeepsSendProgress(t *testing.T) {
 
 func TestRacePerRequestSendCheckIsInvoked(t *testing.T) {
 	called := 0
-	check := func() error { called++; return errors.New("denied") }
+	check := func() error {
+		called++
+		return errors.New("denied")
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

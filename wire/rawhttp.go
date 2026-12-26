@@ -221,6 +221,38 @@ func rawWireHeadBody(raw []byte) (head, body []byte) {
 	return append([]byte(nil), raw...), nil
 }
 
+func requestNeedsCloseWrite(head, body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+
+	idx, _ := findHeadEnd(head)
+	if idx < 0 {
+		return true
+	}
+
+	lines := bytes.Split(head[:idx], []byte{'\n'})
+	for _, line := range lines[1:] {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+
+		name := strings.TrimSpace(string(line[:colon]))
+		if strings.EqualFold(name, "Content-Length") ||
+			strings.EqualFold(name, "Transfer-Encoding") {
+			return false
+		}
+	}
+
+	return true
+}
+
 func rawWireMethod(raw []byte) string {
 	line := raw
 	if end := bytes.IndexAny(raw, "\r\n"); end >= 0 {
@@ -510,7 +542,9 @@ func DoRawHTTP(ctx context.Context, req RawHTTPRequest, dial DialContext) (RawHT
 		}
 		return res, werr
 	}
-	closeWrite(conn)
+	if requestNeedsCloseWrite(head, body) {
+		closeWrite(conn)
+	}
 	res, err := readRawResponse(conn, requestMethodForWire(req, head))
 	res.RequestHead = append([]byte(nil), head...)
 	res.RequestBody = append([]byte(nil), body...)
