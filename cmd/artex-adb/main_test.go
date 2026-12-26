@@ -95,21 +95,39 @@ func TestWaitForBrokerHandlesConcurrentStartRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
-	defer ln.Close()
 
-	// Simulate losing the cold-start bind race while another broker is listening.
+	addr := ln.Addr().String()
+
+	// Simulate losing the cold-start bind race while another
+	// broker is listening.
 	exited := make(chan error, 1)
 	exited <- errors.New("exit status 1")
+
 	if err := waitForBroker(addr, exited, time.Second, ""); err != nil {
+		_ = ln.Close()
 		t.Fatalf("waitForBroker failed despite active listener: %v", err)
 	}
 
-	// When nothing is listening, an early broker exit must still fail.
-	_ = ln.Close()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	// Check whether the readiness probe incorrectly succeeds
+	// after the listener has been closed.
+	if listening := portListening(addr); listening {
+		t.Fatalf(
+			"portListening(%s) returned true after the listener closed",
+			addr,
+		)
+	}
+
 	exited2 := make(chan error, 1)
 	exited2 <- errors.New("exit status 1")
+
 	if err := waitForBroker(addr, exited2, time.Second, ""); err == nil {
-		t.Fatal("waitForBroker succeeded with dead broker and no listener")
+		t.Fatalf(
+			"waitForBroker(%s) succeeded with dead broker and no listener",
+			addr,
+		)
 	}
 }
