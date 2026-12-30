@@ -110,23 +110,27 @@ func DSN() (dsn, source string, err error) {
 	return config.PostgresDSN()
 }
 
-// SuffixTestDatabase rewrites the ARTEX_PG_DSN environment variable so its
-// database name carries the given suffix (artex -> artex_agent). Called from
+// SuffixTestDatabase resolves the configured PostgreSQL DSN and rewrites its
+// database name with the given suffix (artex -> artex_agent). Called from
 // package TestMain functions so every go test package runs against its own
 // database: parallel package processes then cannot contend on the same tables
-// (the under-load deadlock family, #80). No-op when ARTEX_PG_DSN is unset —
-// config-file and production paths are untouched. Open creates the suffixed
-// database automatically (ensureDatabase) and builds its schema only on the
-// first Open of the process.
+// (the under-load deadlock family, #80).
+//
+// DSN resolution follows the normal application precedence:
+// ARTEX_PG_DSN > component environment variables > config file.
+// If no valid DSN is available, this function leaves the environment unchanged.
+// Open creates the suffixed database automatically (ensureDatabase).
 func SuffixTestDatabase(suffix string) {
-	v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
-	if v == "" {
+	v, _, err := DSN()
+	if err != nil || strings.TrimSpace(v) == "" {
 		return
 	}
+
 	u, err := url.Parse(v)
 	if err != nil || u.Path == "" || u.Path == "/" {
 		return
 	}
+
 	u.Path = "/" + strings.TrimPrefix(u.Path, "/") + "_" + suffix
 	suffixedTestDSN = u.String()
 	_ = os.Setenv("ARTEX_PG_DSN", suffixedTestDSN)
