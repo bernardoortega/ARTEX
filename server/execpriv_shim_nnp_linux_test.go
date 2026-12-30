@@ -3,12 +3,14 @@
 package server
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const nnpShimHelperEnv = "ARTEX_NNP_SHIM_HELPER"
@@ -24,9 +26,21 @@ func TestExecDropShimInheritsNoNewPrivs(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root: the shim drops to the executor identity before it execs")
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestExecDropShimNoNewPrivsHelper$")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		ctx,
+		os.Args[0],
+		"-test.run=^TestExecDropShimNoNewPrivsHelper$",
+	)
 	cmd.Env = append(os.Environ(), nnpShimHelperEnv+"=1", "GOMAXPROCS=1")
+	cmd.WaitDelay = 2 * time.Second
+
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("shim helper timed out: %v\n%s", ctx.Err(), out)
+	}
 	if err != nil {
 		t.Fatalf("shim helper failed: %v\n%s", err, out)
 	}

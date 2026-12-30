@@ -20,13 +20,63 @@ type isolationRootFixture struct {
 	keyDir, config string
 }
 
+// probeExecutablePath places a private, root-owned copy of the test binary in
+// the fixture's sticky temporary directory. The executor can traverse and run
+// it, but cannot replace it.
+func (f *execRootFixture) probeExecutablePath() string {
+	return filepath.Join(f.tmp, "server.test-probe")
+}
+
+func (f *execRootFixture) stageProbeExecutable(t *testing.T) string {
+	t.Helper()
+	source, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test executable: %v", err)
+	}
+	contents, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatalf("read test executable: %v", err)
+	}
+	dest := f.probeExecutablePath()
+	if err := os.WriteFile(dest, contents, 0o755); err != nil {
+		t.Fatalf("stage test executable for executor: %v", err)
+	}
+	if err := os.Chmod(dest, 0o755); err != nil {
+		t.Fatalf("make staged test executable runnable: %v", err)
+	}
+	return dest
+}
+
+// installTestBashShim installs the normal shim, then points its bash symlink
+// at the staged executable. The shim and the subsequent probe must both avoid
+// the Go build directory, whose 0700 parent is intentionally inaccessible.
+func (f *execRootFixture) installTestBashShim(t *testing.T) {
+	t.Helper()
+	staged := f.stageProbeExecutable(t)
+	if err := InstallBashShim(f.priv); err != nil {
+		t.Fatalf("install Bash shim: %v", err)
+	}
+	shimDir := filepath.SplitList(os.Getenv("PATH"))[0]
+	bashLink := filepath.Join(shimDir, "bash")
+	if err := os.Remove(bashLink); err != nil {
+		t.Fatalf("replace Bash shim link: %v", err)
+	}
+	if err := os.Symlink(staged, bashLink); err != nil {
+		t.Fatalf("link Bash shim to staged executable: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shimDir) })
+}
+
+func (f *execRootFixture) selfTest(p ExecPrivilege, targets IsolationTargets) error {
+	return isolationSelfTest(p, targets, func(spec isolationProbeSpec) (isolationProbeReport, error) {
+		return runIsolationProbeWithExecutable(spec, f.probeExecutablePath())
+	})
+}
+
 func newIsolationRootFixture(t *testing.T) *isolationRootFixture {
 	t.Helper()
 	f := newExecRootFixture(t) // skips without root
-	if err := InstallBashShim(f.priv); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(filepath.SplitList(os.Getenv("PATH"))[0]) })
+	f.installTestBashShim(t)
 	keyDir := filepath.Join(f.data, "..", filepath.Base(f.data)+"-keys")
 	if err := os.Mkdir(keyDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -58,7 +108,7 @@ func TestIsolationSelfTestPassesAsRoot(t *testing.T) {
 	if os.Getenv("ARTEX_PG_DSN") == "" {
 		t.Log("ARTEX_PG_DSN unset: the database check is not exercised")
 	}
-	if err := IsolationSelfTest(f.priv, f.targets()); err != nil {
+	if err := f.selfTest(f.priv, f.targets()); err != nil {
 		t.Fatalf("self-test on an isolated setup: %v", err)
 	}
 }
@@ -78,7 +128,7 @@ func TestIsolationSelfTestDetectsReadableSecretAsRoot(t *testing.T) {
 	if err := syscall.Stat(key, &st); err != nil {
 		t.Fatal(err)
 	}
-	err := IsolationSelfTest(f.priv, f.targets())
+	err := f.selfTest(f.priv, f.targets())
 	if err == nil {
 		t.Fatal("self-test accepted a world-readable key")
 	}
@@ -153,15 +203,12 @@ func TestPrepareExecPrivilegeOwnsKeysAndConfigAsRoot(t *testing.T) {
 	if err != nil || string(out) != "done\n" {
 		t.Fatalf("executor read of the key and config: %v\n%s", err, out)
 	}
-	if err := InstallBashShim(f.priv); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(filepath.SplitList(os.Getenv("PATH"))[0]) })
+	f.installTestBashShim(t)
 	// As at startup (cmd/artex): the 0755 key dir is locked down before the self-test.
 	if err := LockDownKeyDir(keyDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := IsolationSelfTest(f.priv, IsolationTargets{DataDir: f.data, KeyDir: keyDir, ConfigPath: config}); err != nil {
+	if err := f.selfTest(f.priv, IsolationTargets{DataDir: f.data, KeyDir: keyDir, ConfigPath: config}); err != nil {
 		t.Fatalf("self-test after PrepareExecPrivilege: %v", err)
 	}
 }
@@ -173,7 +220,7 @@ func TestIsolationSelfTestDetectsWritableDirsAsRoot(t *testing.T) {
 	if err := os.Chmod(f.data, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	err := IsolationSelfTest(f.priv, f.targets())
+	err := f.selfTest(f.priv, f.targets())
 	if err == nil || !strings.Contains(err.Error(), "Bash can create files in "+f.data) {
 		t.Fatalf("self-test with a world-writable data directory: %v", err)
 	}
@@ -183,7 +230,7 @@ func TestIsolationSelfTestDetectsWritableDirsAsRoot(t *testing.T) {
 	if err := os.Chown(f.keyDir, DefaultExecUID, 0); err != nil {
 		t.Fatal(err)
 	}
-	err = IsolationSelfTest(f.priv, f.targets())
+	err = f.selfTest(f.priv, f.targets())
 	if err == nil || !strings.Contains(err.Error(), "Bash can create files in "+f.keyDir) {
 		t.Fatalf("self-test with a key directory owned by the executor: %v", err)
 	}
@@ -209,7 +256,7 @@ func TestIsolationSelfTestDetectsReplaceableParentAsRoot(t *testing.T) {
 	}
 	tg := f.targets()
 	tg.DataDir = data
-	err := IsolationSelfTest(f.priv, tg)
+	err := f.selfTest(f.priv, tg)
 	if err == nil || !strings.Contains(err.Error(), "an agent process can replace "+data) {
 		t.Fatalf("self-test with a replaceable data directory: %v", err)
 	}
@@ -231,14 +278,14 @@ func TestIsolationSelfTestDetectsWritableSkillsAsRoot(t *testing.T) {
 	}
 	tg := f.targets()
 	tg.SkillDir = skills
-	if err := IsolationSelfTest(f.priv, tg); err != nil {
+	if err := f.selfTest(f.priv, tg); err != nil {
 		t.Fatalf("self-test with a root-only skill tree: %v", err)
 	}
 
 	if err := os.Chown(md, DefaultExecUID, DefaultExecGID); err != nil {
 		t.Fatal(err)
 	}
-	err := IsolationSelfTest(f.priv, tg)
+	err := f.selfTest(f.priv, tg)
 	if err == nil || !strings.Contains(err.Error(), "can change the skill entry "+md) {
 		t.Fatalf("self-test with a skill file owned by the executor: %v", err)
 	}
@@ -249,7 +296,7 @@ func TestIsolationSelfTestDetectsWritableSkillsAsRoot(t *testing.T) {
 	if err := os.Chmod(skills, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	err = IsolationSelfTest(f.priv, tg)
+	err = f.selfTest(f.priv, tg)
 	if err == nil || !strings.Contains(err.Error(), "Bash can create files in "+skills) || !strings.Contains(err.Error(), "can change the skill entry "+skills) {
 		t.Fatalf("self-test with a world-writable skill directory: %v", err)
 	}
@@ -265,7 +312,7 @@ func TestIsolationSelfTestDetectsPasswordlessDatabaseAsRoot(t *testing.T) {
 	host, port := fakeTrustPG(t)
 	tg := f.targets()
 	tg.DSN = "postgres://artex:server-password@" + host + ":" + strconv.Itoa(int(port)) + "/artex"
-	err := IsolationSelfTest(f.priv, tg)
+	err := f.selfTest(f.priv, tg)
 	if err == nil || !strings.Contains(err.Error(), `database session as "artex"`) {
 		t.Fatalf("self-test against a passwordless database: %v", err)
 	}

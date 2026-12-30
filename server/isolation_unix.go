@@ -63,6 +63,17 @@ type isolationProbeReport struct {
 // each failure. With the privilege drop disabled there is nothing to test: agent
 // processes run as the server, and that is reported as the failure.
 func IsolationSelfTest(p ExecPrivilege, t IsolationTargets) error {
+	return isolationSelfTest(p, t, runIsolationProbe)
+}
+
+// isolationSelfTest accepts the probe launcher so root-only tests can run a
+// staged copy of the test binary. Go's test binary normally lives below a
+// private 0700 build directory, which an executor identity cannot traverse.
+func isolationSelfTest(
+	p ExecPrivilege,
+	t IsolationTargets,
+	probe func(isolationProbeSpec) (isolationProbeReport, error),
+) error {
 	if !p.Enabled {
 		return errors.New("agent processes run with the server's identity: the privilege drop is off (the server is not root, or -exec-uid is negative)")
 	}
@@ -73,7 +84,7 @@ func IsolationSelfTest(p ExecPrivilege, t IsolationTargets) error {
 	}
 	failures = append(failures, replaceableDirFailures(spec.Unwritable, p.UID, p.GID)...)
 	failures = append(failures, skillTreeFailures(t.SkillDir, p.UID, p.GID)...)
-	rep, err := runIsolationProbe(spec)
+	rep, err := probe(spec)
 	if err != nil {
 		failures = append(failures, fmt.Sprintf("the probe did not run through the Bash shim: %v", err))
 	} else {
@@ -354,11 +365,17 @@ func fileToolIsolationFailures(secrets []string) []string {
 // up on PATH, where InstallBashShim put the shim that drops to the executor. bash
 // then execs this binary as the probe, which gets the spec on stdin.
 func runIsolationProbe(spec isolationProbeSpec) (isolationProbeReport, error) {
-	var rep isolationProbeReport
 	self, err := os.Executable()
 	if err != nil {
-		return rep, err
+		return isolationProbeReport{}, err
 	}
+	return runIsolationProbeWithExecutable(spec, self)
+}
+
+// runIsolationProbeWithExecutable is also used by root-only tests with a copy
+// of the test binary staged somewhere the executor can traverse.
+func runIsolationProbeWithExecutable(spec isolationProbeSpec, self string) (isolationProbeReport, error) {
+	var rep isolationProbeReport
 	in, err := json.Marshal(spec)
 	if err != nil {
 		return rep, err
