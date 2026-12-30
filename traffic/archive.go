@@ -19,6 +19,7 @@ import (
 const (
 	archiveVersionV1 = 1
 	archiveVersionV2 = 2
+	archiveVersionV3 = 3
 	// maxIndexCompressedInput leaves room for framing overhead and incompressible data.
 	maxIndexCompressedInput = 2 * maxIndexBody
 )
@@ -50,6 +51,7 @@ type ArchiveExchange struct {
 	RespBody       []byte  `json:"resp_body,omitempty"`
 	RespBlob       string  `json:"resp_blob,omitempty"`
 	TaskID         string  `json:"task_id,omitempty"`
+	ToolUseID      string  `json:"tool_use_id,omitempty"`
 	Rewritten      bool    `json:"rewritten,omitempty"`
 	RewriteRuleIDs []int64 `json:"rewrite_rule_ids,omitempty"`
 }
@@ -76,7 +78,7 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	// Keep a single cursor even with a one-connection pool. Aggregate the
 	// trace separately so multiple applied rules never duplicate large bodies.
 	// No applied rows give SQL NULL, while applied hooks alone give JSON [].
-	rows, err := t.db.Query(`SELECT e.id,e.ts,e.host,e.method,e.url_template,e.url,e.status,e.content_type,e.req_len,e.resp_len,e.path,COALESCE(e.task_id,''),
+	rows, err := t.db.Query(`SELECT e.id,e.ts,e.host,e.method,e.url_template,e.url,e.status,e.content_type,e.req_len,e.resp_len,e.path,COALESCE(e.task_id,''),COALESCE(e.tool_use_id,''),
   b.id IS NOT NULL, COALESCE(b.req_head,''), b.req_body, COALESCE(b.req_blob,''),
   COALESCE(b.resp_head,''), b.resp_body, COALESCE(b.resp_blob,''),
   (SELECT json_group_array(DISTINCT r.rule_id ORDER BY r.rule_id) FILTER (WHERE r.rule_id IS NOT NULL)
@@ -87,7 +89,7 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`)`, args...)
 		return 0, err
 	}
 	defer rows.Close()
-	snapshot := ArchiveSnapshot{Version: archiveVersionV2}
+	snapshot := ArchiveSnapshot{Version: archiveVersionV3}
 	blobs := map[string]struct{}{}
 	for rows.Next() {
 		var item ArchiveExchange
@@ -95,7 +97,7 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`)`, args...)
 		var hasBody bool
 		var ruleIDs sql.RawBytes
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.TaskID,
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.TaskID, &item.ToolUseID,
 			&hasBody, &item.ReqHead, &item.ReqBody, &item.ReqBlob,
 			&item.RespHead, &item.RespBody, &item.RespBlob, &ruleIDs); err != nil {
 			return 0, err
@@ -191,7 +193,8 @@ func splitLegacyArchiveHTTP(raw []byte) (string, []byte) {
 // and repeated restore attempts are safe after a partial external failure.
 // Version 1 archives carry no rewrite provenance (imported as unrewritten).
 // Version 2 archives carry per-exchange rewritten + rewrite_rule_ids and
-// reconstruct minimal applied rows in exchange_rewrites (phase='archived',
+// Version 3 additionally carries the exact Norma tool_use_id; v1/v2 imports
+// always leave it empty. Reconstruct minimal applied rows in exchange_rewrites (phase='archived',
 // outcome='applied', rule_snapshot=NULL) so RewriteInfo and the rewritten list
 // filter return the same provenance without inventing a rule snapshot. An
 // archive entry without a recorded task_id stays unowned; the restoring task
@@ -211,7 +214,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return 0, err
 	}
-	if snapshot.Version != archiveVersionV1 && snapshot.Version != archiveVersionV2 {
+	if snapshot.Version != archiveVersionV1 && snapshot.Version != archiveVersionV2 && snapshot.Version != archiveVersionV3 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
 	t.wmu.Lock()
@@ -257,9 +260,14 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, item.TaskID)
+		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,tool_use_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, item.TaskID, func() string {
+				if snapshot.Version >= archiveVersionV3 {
+					return item.ToolUseID
+				}
+				return ""
+			}())
 		if err != nil {
 			return imported, err
 		}

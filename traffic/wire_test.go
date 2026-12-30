@@ -22,6 +22,7 @@ func TestRecordWireExchangeStoresRawExchangeAndObserver(t *testing.T) {
 	respHead := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Dup: a\r\nx-dup: b\r\nContent-Length: 2\r\n\r\n"
 	id, err := tr.RecordWireExchange(WireExchange{
 		TaskID:       "42",
+		ToolUseID:    "norma-call-123",
 		Method:       "POST",
 		URL:          "http://app.example:8080/api/items/7?x=1",
 		RequestHead:  []byte(reqHead),
@@ -36,14 +37,14 @@ func TestRecordWireExchangeStoresRawExchangeAndObserver(t *testing.T) {
 	if id == "" {
 		t.Fatal("empty exchange id")
 	}
-	var taskID, method, host, urlTemplate, gotReqHead, gotRespHead string
+	var taskID, toolUseID, method, host, urlTemplate, gotReqHead, gotRespHead string
 	var status, duration int
-	if err := tr.DB().QueryRow(`SELECT task_id, method, host, url_template, status, duration_ms FROM exchanges WHERE id=?`, id).
-		Scan(&taskID, &method, &host, &urlTemplate, &status, &duration); err != nil {
+	if err := tr.DB().QueryRow(`SELECT task_id, tool_use_id, method, host, url_template, status, duration_ms FROM exchanges WHERE id=?`, id).
+		Scan(&taskID, &toolUseID, &method, &host, &urlTemplate, &status, &duration); err != nil {
 		t.Fatal(err)
 	}
-	if taskID != "42" || method != "POST" || host != "app.example" || urlTemplate != "/api/items/{id}" || status != 200 || duration != 17 {
-		t.Fatalf("row = task=%q method=%q host=%q template=%q status=%d duration=%d", taskID, method, host, urlTemplate, status, duration)
+	if taskID != "42" || toolUseID != "norma-call-123" || method != "POST" || host != "app.example" || urlTemplate != "/api/items/{id}" || status != 200 || duration != 17 {
+		t.Fatalf("row = task=%q tool_use_id=%q method=%q host=%q template=%q status=%d duration=%d", taskID, toolUseID, method, host, urlTemplate, status, duration)
 	}
 	if err := tr.DB().QueryRow(`SELECT req_head, resp_head FROM exchange_bodies WHERE id=?`, id).Scan(&gotReqHead, &gotRespHead); err != nil {
 		t.Fatal(err)
@@ -164,7 +165,7 @@ func TestSpillReplacesPartialExistingBlob(t *testing.T) {
 func TestIncompleteWireExchangeDoesNotSatisfyTaskCoverage(t *testing.T) {
 	tr, _ := openTraffic(t)
 	partial, err := tr.RecordWireExchange(WireExchange{
-		TaskID: "9", Method: "GET", URL: "http://app.example/partial",
+		TaskID: "9", ToolUseID: "partial-call", Method: "GET", URL: "http://app.example/partial",
 		RequestHead:  []byte("GET /partial HTTP/1.1\r\nHost: app.example\r\n\r\n"),
 		ResponseHead: []byte("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n"),
 		ResponseBody: []byte("short"),
@@ -185,9 +186,9 @@ func TestIncompleteWireExchangeDoesNotSatisfyTaskCoverage(t *testing.T) {
 	if ok, err := tr.ExchangeExistsForTask(context.Background(), 9, partial); err != nil || ok {
 		t.Fatalf("incomplete exchange satisfied coverage: ok=%v err=%v", ok, err)
 	}
-	var storedTaskID string
-	if err := tr.DB().QueryRow("SELECT task_id FROM exchanges WHERE id=?", partial).Scan(&storedTaskID); err != nil || storedTaskID != "" {
-		t.Fatalf("incomplete diagnostic task_id=%q err=%v, want unowned", storedTaskID, err)
+	var storedTaskID, storedToolUseID string
+	if err := tr.DB().QueryRow("SELECT task_id, tool_use_id FROM exchanges WHERE id=?", partial).Scan(&storedTaskID, &storedToolUseID); err != nil || storedTaskID != "" || storedToolUseID != "" {
+		t.Fatalf("incomplete diagnostic task_id=%q tool_use_id=%q err=%v, want unowned and uncorrelated", storedTaskID, storedToolUseID, err)
 	}
 	if _, _, err := tr.Get(partial); err != nil {
 		t.Fatalf("incomplete diagnostic no longer inspectable: %v", err)

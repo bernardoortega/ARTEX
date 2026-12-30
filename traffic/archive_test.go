@@ -781,7 +781,7 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
-func TestTrafficArchiveV2RewriteProvenanceRoundTripAndByteIdentical(t *testing.T) {
+func TestTrafficArchiveV3RewriteProvenanceRoundTripAndByteIdentical(t *testing.T) {
 	src, err := Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -850,8 +850,8 @@ VALUES('ex-skipped-only',0,'request',5,'skipped','not rewritten: binary'),('ex-s
 	if err := json.Unmarshal(raw1, &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Version != 2 {
-		t.Fatalf("archive version = %d, want 2", snap.Version)
+	if snap.Version != archiveVersionV3 {
+		t.Fatalf("archive version = %d, want %d", snap.Version, archiveVersionV3)
 	}
 	if len(snap.Exchanges) != 4 {
 		t.Fatalf("archive exchanges = %d, want 4", len(snap.Exchanges))
@@ -941,6 +941,47 @@ VALUES('ex-skipped-only',0,'request',5,'skipped','not rewritten: binary'),('ex-s
 	}
 }
 
+func TestTrafficArchiveV3PreservesToolUseID(t *testing.T) {
+	src, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	const host = "tool-use-archive.example"
+	_, err = src.RecordWireExchange(WireExchange{
+		TaskID: "17", ToolUseID: "norma-use-abc",
+		Method: "GET", URL: "https://" + host + "/health",
+		RequestHead:  []byte("GET /health HTTP/1.1\r\nHost: " + host + "\r\n\r\n"),
+		ResponseHead: []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
+		ResponseBody: []byte("ok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exportDir := filepath.Join(t.TempDir(), "export")
+	if n, err := src.ExportHosts([]string{host}, exportDir); err != nil || n != 1 {
+		t.Fatalf("ExportHosts = (%d, %v), want (1, nil)", n, err)
+	}
+
+	dst, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if n, err := dst.ImportArchive(exportDir); err != nil || n != 1 {
+		t.Fatalf("ImportArchive = (%d, %v), want (1, nil)", n, err)
+	}
+	var taskID, toolUseID string
+	if err := dst.DB().QueryRow(`SELECT task_id, tool_use_id FROM exchanges WHERE url=?`, "https://"+host+"/health").Scan(&taskID, &toolUseID); err != nil {
+		t.Fatal(err)
+	}
+	if taskID != "17" || toolUseID != "norma-use-abc" {
+		t.Fatalf("restored correlation = task %q / tool_use_id %q", taskID, toolUseID)
+	}
+}
+
 func TestTrafficArchiveV1FixtureImportsWithoutRewritten(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "traffic")
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
@@ -1026,7 +1067,7 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 	}
 	defer tr.Close()
 
-	for _, ver := range []int{-1, 0, 3, 99} {
+	for _, ver := range []int{-1, 0, 4, 99} {
 		dir := filepath.Join(t.TempDir(), "traffic")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -1038,5 +1079,117 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 		if _, err := tr.ImportArchive(dir); err == nil || !strings.Contains(err.Error(), "unsupported traffic archive version") {
 			t.Fatalf("ImportArchive(version=%d) err = %v, want unsupported version error", ver, err)
 		}
+	}
+}
+
+func TestTrafficArchiveToolUseIDVersionCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		wantID  string
+	}{
+		{"v1", archiveVersionV1, ""},
+		{"v2", archiveVersionV2, ""},
+		{"v3", archiveVersionV3, "norma-call-123"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := Open(t.TempDir(), "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+
+			const host = "version-compat.example"
+
+			_, err = src.RecordWireExchange(WireExchange{
+				TaskID:       "17",
+				ToolUseID:    "norma-call-123",
+				Method:       "GET",
+				URL:          "https://" + host + "/health",
+				RequestHead:  []byte("GET /health HTTP/1.1\r\nHost: " + host + "\r\n\r\n"),
+				ResponseHead: []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
+				ResponseBody: []byte("ok"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dir := filepath.Join(t.TempDir(), "archive")
+
+			if _, err := src.ExportHosts([]string{host}, dir); err != nil {
+				t.Fatal(err)
+			}
+
+			// ExportHosts writes archive.json.
+			// Locate the exact filename from the implementation if necessary.
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var archivePath string
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+					if archivePath != "" {
+						t.Fatal("multiple archive JSON files found")
+					}
+					archivePath = filepath.Join(dir, entry.Name())
+				}
+			}
+			if archivePath == "" {
+				t.Fatal("archive JSON file not found")
+			}
+
+			raw, err := os.ReadFile(archivePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var snap ArchiveSnapshot
+			if err := json.Unmarshal(raw, &snap); err != nil {
+				t.Fatal(err)
+			}
+
+			if len(snap.Exchanges) != 1 {
+				t.Fatalf("exchanges = %d, want 1", len(snap.Exchanges))
+			}
+
+			snap.Version = tc.version
+			snap.Exchanges[0].ToolUseID = "norma-call-123"
+
+			raw, err = json.Marshal(snap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(archivePath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			dst, err := Open(t.TempDir(), "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+
+			if n, err := dst.ImportArchive(dir); err != nil || n != 1 {
+				t.Fatalf("ImportArchive = (%d, %v), want (1, nil)", n, err)
+			}
+
+			var taskID, toolUseID string
+			err = dst.DB().QueryRow(
+				`SELECT task_id, tool_use_id FROM exchanges WHERE host=?`,
+				host,
+			).Scan(&taskID, &toolUseID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if taskID != "17" || toolUseID != tc.wantID {
+				t.Fatalf(
+					"restored task=%q tool_use_id=%q, want task=17 tool_use_id=%q",
+					taskID, toolUseID, tc.wantID,
+				)
+			}
+		})
 	}
 }
