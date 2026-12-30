@@ -276,7 +276,7 @@ func TestProveGoalRefusesFalsePositiveFinding(t *testing.T) {
 	if st := nodeState(t, s, goal); st != "open" || tsx.GoalMet {
 		t.Fatalf("false_positive finding: goal state %q GoalMet=%v, want open/false", st, tsx.GoalMet)
 	}
-	if res := prove(ok); res.IsError || nodeState(t, s, goal) != "met" {
+	if res := prove(ok); res.IsError || nodeState(t, s, goal) != "met" || !tsx.GoalMet {
 		t.Fatalf("confirmed finding: IsError=%v state=%q %q", res.IsError, nodeState(t, s, goal), res.Flatten())
 	}
 }
@@ -304,7 +304,7 @@ func TestProveGoalAllowsRiskAcceptedFinding(t *testing.T) {
 	tsx := NewToolSet(s, "planner")
 	tsx.SetTrafficProofChecker(func(_ context.Context, id string) (bool, error) { return id == "ex-risk-1", nil })
 	res := callGuardTool(t, tsx.proveGoal(), `{"goal_id":`+strconv.FormatInt(goal, 10)+`,"evidence_id":`+strconv.FormatInt(rec.NodeID, 10)+`,"reason":"accepted risk real finding"}`)
-	if res.IsError || nodeState(t, s, goal) != "met" || !tsx.GoalMet {
+	if !res.IsError || !strings.Contains(res.Flatten(), "requires structured request-to-claim verification") || nodeState(t, s, goal) != "open" || tsx.GoalMet {
 		t.Fatalf("risk_accepted finding: IsError=%v state=%q GoalMet=%v %q", res.IsError, nodeState(t, s, goal), tsx.GoalMet, res.Flatten())
 	}
 }

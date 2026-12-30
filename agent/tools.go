@@ -152,25 +152,32 @@ type ToolSet struct {
 	// exists in the live capture store during prove_goal. Planner.Plan wires it
 	// from the finding recorder; nil or any error fails closed.
 	trafficProofChecker func(ctx context.Context, trafficID string) (bool, error)
+
 	// taskTrafficChecker verifies that a traffic id cited by record_coverage
 	// exists in the live capture store and is owned by taskID (rejecting
 	// unowned and cross-task exchanges).
-	taskTrafficChecker func(ctx context.Context, taskID int64, trafficID string) (bool, error)
+	taskTrafficChecker func(
+		ctx context.Context,
+		taskID int64,
+		trafficID string,
+	) (bool, error)
 
-	// taskTrafficReader retrieves complete HTTP exchanges owned by taskID.
+	// taskTrafficReader retrieves the original HTTP exchanges owned by
+	// taskID. prove_goal uses it to verify actual captured evidence.
 	taskTrafficReader func(
 		ctx context.Context,
 		taskID int64,
 		trafficIDs []string,
 		consume func(traffic.EvidenceExchange) error,
 	) error
-	as                 *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs                 *db.CompanyStore // company store (optional)
+
+	as                 *db.AssetStore
+	cs                 *db.CompanyStore
 	ts                 *db.ExplorationStore
 	statefulGuard      *intercept.StatefulTargetGuard
 	strictGateConstant *bool
 	worker             string
-	taskID             int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	taskID             int64
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -1856,6 +1863,20 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("prove_goal refused: finding %d cannot close goal %d (%s). The finding remains recorded and visible; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or for non-HTTP goals prove with an observed tool_output fact tied to a recorded tool_result or an operator_input fact backed by a recorded operator message. Goal %d stays open.", ev, goal, check.Reason, goal)), nil
 				}
 			}
+			// HTTP and web-security claims require structured request-to-claim
+			// verification. Activity provenance and traffic existence alone
+			// cannot establish that the observed exchange satisfies the goal.
+			if requiresStructuredHTTPProof(goalNode) ||
+				requiresStructuredHTTPProof(evidenceNode) {
+
+				return actool.Errorf(fmt.Sprintf(
+					"prove_goal refused (fail-closed): HTTP/web-security proof "+
+						"requires structured request-to-claim verification. "+
+						"Evidence %d cannot currently prove goal %d. "+
+						"The goal stays open.",
+					ev, goal,
+				)), nil
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
 			// Each time a goal is marked met, check whether [all goals] of this task are
@@ -2567,9 +2588,18 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	return t.ts.AddNode(db.KindHint, payload, 0, "active", t.worker, anchors)
 }
 
+type HTTPProofRequirements struct {
+	Protocol string `json:"protocol"`
+	Host     string `json:"host"`
+	Path     string `json:"path"`
+	Method   string `json:"method"`
+	Actor    string `json:"actor"`
+}
+
 type goalItem struct {
-	Text      string `json:"text"`
-	VulnClass string `json:"vulnclass"`
+	Text              string                 `json:"text"`
+	VulnClass         string                 `json:"vulnclass"`
+	ProofRequirements *HTTPProofRequirements `json:"proof_requirements,omitempty"`
 }
 
 // addOneGoal attaches a goal node (open) to the exploration graph: linked to the
@@ -2583,8 +2613,49 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 		return 0, fmt.Errorf("text must not be empty")
 	}
 	payload := map[string]any{"text": text}
+
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
 		payload["vulnclass"] = vc
+	}
+
+	if it.ProofRequirements != nil {
+		p := *it.ProofRequirements
+
+		p.Protocol = strings.ToLower(strings.TrimSpace(p.Protocol))
+		p.Host = strings.ToLower(strings.TrimSpace(p.Host))
+		p.Path = strings.TrimSpace(p.Path)
+		p.Method = strings.ToUpper(strings.TrimSpace(p.Method))
+		p.Actor = strings.ToLower(strings.TrimSpace(p.Actor))
+
+		if p.Protocol != "http" {
+			return 0, fmt.Errorf(
+				"unsupported proof protocol %q",
+				p.Protocol,
+			)
+		}
+
+		if p.Host == "" {
+			return 0, fmt.Errorf("proof_requirements.host is required")
+		}
+
+		if !strings.HasPrefix(p.Path, "/") {
+			return 0, fmt.Errorf(
+				"proof_requirements.path must start with /",
+			)
+		}
+
+		if p.Method == "" {
+			return 0, fmt.Errorf("proof_requirements.method is required")
+		}
+
+		if p.Actor != "anonymous" {
+			return 0, fmt.Errorf(
+				"unsupported HTTP proof actor %q",
+				p.Actor,
+			)
+		}
+
+		payload["proof_requirements"] = p
 	}
 	origin := t.worker
 	if origin == "" {
@@ -2600,6 +2671,40 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	return id, nil
 }
 
+func httpProofRequirementsSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Concrete request conditions required to prove this goal.",
+		"properties": map[string]any{
+			"protocol": map[string]any{
+				"type": "string",
+				"enum": []string{"http"},
+			},
+			"host": map[string]any{
+				"type": "string",
+			},
+			"path": map[string]any{
+				"type": "string",
+			},
+			"method": map[string]any{
+				"type": "string",
+			},
+			"actor": map[string]any{
+				"type": "string",
+				"enum": []string{"anonymous"},
+			},
+		},
+		"required": []string{
+			"protocol",
+			"host",
+			"path",
+			"method",
+			"actor",
+		},
+		"additionalProperties": false,
+	}
+}
+
 // setGoals adds exploration goals (goal nodes) to [this task]. It is both the goal
 // decomposer's submission tool and the main agent's tool for adding goals at runtime
 // — the same managed tool, with description/schema editable in the web UI and
@@ -2610,10 +2715,24 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			"★Batch preferred: put multiple goals in the goals array in a single submission; the returned ids match it in length and order (failed items get id=0, details in errors). For a single goal, omit goals and pass the top-level text.\n"+
 			"vulnclass is optional: the corresponding vulnerability class (e.g. SQLi/IDOR); leave empty for business-logic goals. Whether a goal is met is judged and marked met by the system; this tool only adds.",
 		obj(map[string]any{
-			"task_id":   str("optional: target task id (required when called from a task-less chat agent such as Auto)"),
-			"goals":     map[string]any{"type": "array", "description": "[Prefer this] array of goals to add, processed in order. Each element: text (required, an independently verifiable final goal) + vulnclass (optional). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"text":      str("[single] one independently verifiable final goal"),
-			"vulnclass": str("[single] the corresponding vulnerability class (if clear), e.g. SQLi/IDOR; may be empty for business-logic goals"),
+			"task_id": str("optional: target task id (required when called from a task-less chat agent such as Auto)"),
+			"goals": map[string]any{
+				"type":        "array",
+				"description": "[Prefer this] array of independently verifiable goals.",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"text":               str("Independently verifiable final goal."),
+						"vulnclass":          str("Optional vulnerability class."),
+						"proof_requirements": httpProofRequirementsSchema(),
+					},
+					"required":             []string{"text"},
+					"additionalProperties": false,
+				},
+			},
+			"text":               str("[single] one independently verifiable final goal"),
+			"vulnclass":          str("[single] the corresponding vulnerability class (if clear), e.g. SQLi/IDOR; may be empty for business-logic goals"),
+			"proof_requirements": httpProofRequirementsSchema(),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {

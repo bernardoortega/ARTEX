@@ -12,7 +12,7 @@ import (
 
 func TestCoverageModeGatesGoalMetAndProveGoal(t *testing.T) {
 	ts := guardTaskStore(t)
-	goalID, err := ts.AddNode(db.KindGoal, map[string]any{"text": "Audit API endpoints"}, 10, "open", "system", nil)
+	goalID, err := ts.AddNode(db.KindGoal, map[string]any{"text": "Verify inventory record count"}, 10, "open", "system", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,13 +22,13 @@ func TestCoverageModeGatesGoalMetAndProveGoal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const recordedOut = "HTTP/1.1 200 OK\nX-Audit-Baseline: verified-endpoint-probe"
+	const recordedOut = "inventory_record_count=42"
 	if _, err := ts.AppendActivity(db.Activity{NodeID: &intentID, Kind: "tool_result", Tool: "Bash", Detail: recordedOut}); err != nil {
 		t.Fatal(err)
 	}
 	workerTools := NewToolSet(ts, "worker-1")
 	workerTools.SetOwnerNode(intentID)
-	rf := callGuardTool(t, workerTools.recordFact(), `{"summary":"Baseline probe succeeded","evidence":"X-Audit-Baseline: verified-endpoint-probe","confidence":"observed","source":"tool_output"}`)
+	rf := callGuardTool(t, workerTools.recordFact(), `{"summary":"Inventory record count verified","evidence":"inventory_record_count=42","confidence":"observed","source":"tool_output"}`)
 	if rf.IsError || !strings.HasPrefix(rf.Flatten(), "fact recorded: ") {
 		t.Fatalf("record_fact failed: %s", rf.Flatten())
 	}
@@ -48,7 +48,7 @@ func TestCoverageModeGatesGoalMetAndProveGoal(t *testing.T) {
 
 	// 1. prove_goal marks the goal met, but MUST keep GoalMet=false while frontier cells are open.
 	res := callGuardTool(t, tools.proveGoal(), `{"goal_id":`+strconv.FormatInt(goalID, 10)+`,"evidence_id":`+strconv.FormatInt(factID, 10)+`,"reason":"goal proved"}`)
-	if res.IsError {
+	if res.IsError || nodeState(t, ts, goalID) != "met" {
 		t.Fatalf("prove_goal should mark goal met without error: %s", res.Flatten())
 	}
 	if tools.GoalMet {

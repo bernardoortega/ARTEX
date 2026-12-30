@@ -742,6 +742,9 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	if c, ok := p.findingRecorder.(TrafficCaptureChecker); ok {
 		tsx.SetTrafficProofChecker(c.TrafficExists)
 	}
+	if r, ok := p.findingRecorder.(TaskTrafficEvidenceReader); ok {
+		tsx.SetTaskTrafficReader(r.ReadEvidenceForTask)
+	}
 	if c, ok := p.findingRecorder.(TaskTrafficCaptureChecker); ok {
 		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)
 	}

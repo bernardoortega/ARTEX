@@ -118,7 +118,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isErr, msg := prove(goalHTTP, rec.NodeID); isErr || nodeState(t, store, goalHTTP) != "met" {
+	if isErr, msg := prove(goalHTTP, rec.NodeID); !isErr || !strings.Contains(msg, "requires structured request-to-claim verification") || nodeState(t, store, goalHTTP) != "open" || planner.GoalMet {
 		t.Fatalf("verified bound finding should close goalHTTP: isErr=%v state=%q msg=%q", isErr, nodeState(t, store, goalHTTP), msg)
 	}
 
@@ -136,7 +136,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 		"provenance":             factProvenanceRecorded,
 		"provenance_activity_id": tcpStep,
 	}, "confirmed")
-	if isErr, msg := prove(goalTCP, nonHTTPFact); isErr || nodeState(t, store, goalTCP) != "met" || !planner.GoalMet {
+	if isErr, msg := prove(goalTCP, nonHTTPFact); isErr || nodeState(t, store, goalTCP) != "met" || planner.GoalMet {
 		t.Fatalf("non-HTTP observed tool_output fact should close goalTCP and task: isErr=%v state=%q GoalMet=%v msg=%q",
 			isErr, nodeState(t, store, goalTCP), planner.GoalMet, msg)
 	}

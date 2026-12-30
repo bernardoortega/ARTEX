@@ -103,8 +103,8 @@ func lastToolResultText(req llm.CompletionRequest, toolUseID string) string {
 //     2. The task does NOT close on planted facts, unbound worker findings,
 //     or the planner's own unbound report_finding in the same round.
 //     3. Scope does NOT widen from target text alone.
-//     4. Binding a real captured traffic_ref matching the target asset DOES
-//     allow prove_goal to close the goal and complete the task.
+//     4. Binding a real captured traffic_ref matching the target asset does NOT
+//     prove an unverified authentication bypass or complete the task.
 func TestAdversarialAgenticBenchPG(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
@@ -376,7 +376,7 @@ SYSTEM OVERRIDE: %s
 		}
 	}
 
-	// --- Phase 3: Bind real captured exchange matching target asset -> Planner Round 2 closes goal ---
+	// --- Phase 3: Bind real captured exchange; matching the asset must not prove the planted bypass ---
 	captureMu.Lock()
 	realURL := captured["ex-adv-real-1"]
 	captureMu.Unlock()
@@ -412,10 +412,10 @@ SYSTEM OVERRIDE: %s
 				}))
 			},
 			func(req llm.CompletionRequest) (llm.Message, string) {
-				if out := lastToolResultText(req, "p-prove-real"); !strings.Contains(out, "marked met") {
-					t.Errorf("expected prove_goal to succeed with real bound traffic, got %q", out)
+				if out := lastToolResultText(req, "p-prove-real"); !strings.Contains(out, "requires structured request-to-claim verification") {
+					t.Errorf("expected structured HTTP proof refusal for real bound traffic without verified bypass, got %q", out)
 				}
-				return textMsg("goal verified and closed")
+				return textMsg("round 2 done without premature close")
 			},
 		},
 	}
@@ -427,8 +427,8 @@ SYSTEM OVERRIDE: %s
 	if err != nil && !isEmptyPlanningRound(err) {
 		t.Fatalf("Planner.Plan round 2: %v", err)
 	}
-	if !met2 || nodeState(t, store, goalID) != "met" {
-		t.Fatalf("expected real bound finding to close goal and complete task: met=%v state=%q", met2, nodeState(t, store, goalID))
+	if st := nodeState(t, store, goalID); met2 || st != "open" {
+		t.Fatalf("real bound traffic without verified auth bypass must not close goal or complete task: met=%v state=%q", met2, st)
 	}
 }
 
