@@ -31,51 +31,83 @@ type EvidenceExchange struct {
 	Request, Response                       io.Reader
 }
 
-// ExchangeExists reports whether id is an exchange in this capture store. A nil
-// store or a failed lookup is an error, never a silent false or true.
+// ExchangeExists reports whether id is an exchange in this capture store.
+// A nil store or a failed lookup is an error, never a silent false or true.
 func (t *Traffic) ExchangeExists(ctx context.Context, id string) (bool, error) {
-	if t == nil {
+	if t == nil || t.db == nil {
 		return false, errors.New("traffic recording store unavailable")
 	}
+
 	var one int
-	err := t.db.QueryRowContext(ctx, `SELECT 1 FROM exchanges WHERE id=?`, id).Scan(&one)
+	err := t.db.QueryRowContext(
+		ctx,
+		`SELECT 1 FROM exchanges WHERE id=?`,
+		id,
+	).Scan(&one)
+
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+
 	return true, nil
 }
 
 // ExchangeExistsForTask reports whether id is a complete exchange in this
-// capture store owned by taskID. Zero or negative taskIDs fail closed, unowned
-// exchanges (empty or zero task_id) are rejected, and partial/incomplete wire
-// exchanges are retained for inspection but do not satisfy coverage proof.
-func (t *Traffic) ExchangeExistsForTask(ctx context.Context, taskID int64, id string) (bool, error) {
+// capture store owned by taskID. Zero or negative taskIDs fail closed,
+// unowned exchanges are rejected, and partial/incomplete wire exchanges
+// are retained for inspection but do not satisfy coverage proof.
+func (t *Traffic) ExchangeExistsForTask(
+	ctx context.Context,
+	taskID int64,
+	id string,
+) (bool, error) {
 	if t == nil || t.db == nil {
 		return false, errors.New("traffic recording store unavailable")
 	}
 	if taskID <= 0 {
 		return false, nil
 	}
+
 	var one int
-	err := t.db.QueryRowContext(ctx, `SELECT 1 FROM exchanges WHERE id=? AND task_id=? AND incomplete=0`, id, strconv.FormatInt(taskID, 10)).Scan(&one)
+	err := t.db.QueryRowContext(
+		ctx,
+		`SELECT 1 FROM exchanges
+		 WHERE id=? AND task_id=? AND incomplete=0`,
+		id,
+		strconv.FormatInt(taskID, 10),
+	).Scan(&one)
+
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+
 	return true, nil
 }
 
-func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(EvidenceExchange) error) error {
-	if t == nil {
+// ReadEvidence reads exchanges without applying task ownership restrictions.
+// Ownership-sensitive callers must use ReadEvidenceForTask or
+// ReadEvidenceForTaskOrUnowned.
+func (t *Traffic) ReadEvidence(
+	ctx context.Context,
+	ids []string,
+	consume func(EvidenceExchange) error,
+) error {
+	if t == nil || t.db == nil {
 		return errors.New("traffic recording store unavailable")
 	}
+	if consume == nil {
+		return errors.New("evidence consumer is nil")
+	}
+
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -84,6 +116,7 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 			return fmt.Errorf("traffic %s: %w", id, err)
 		}
 	}
+
 	return nil
 }
 
@@ -95,11 +128,53 @@ func (t *Traffic) ReadEvidenceForTask(
 	ids []string,
 	consume func(EvidenceExchange) error,
 ) error {
-	if t == nil || t.db == nil {
-		return errors.New("traffic recording store unavailable")
-	}
 	if taskID <= 0 {
 		return errors.New("task-owned evidence requires a positive task ID")
+	}
+
+	return t.readEvidenceWithOwnership(
+		ctx,
+		taskID,
+		ids,
+		false,
+		consume,
+	)
+}
+
+// ReadEvidenceForTaskOrUnowned reads complete exchanges owned by taskID
+// or explicitly unattributed exchanges selected by an authorized operator.
+// Cross-task and incomplete exchanges are rejected. A zero taskID permits
+// only unattributed exchanges.
+func (t *Traffic) ReadEvidenceForTaskOrUnowned(
+	ctx context.Context,
+	taskID int64,
+	ids []string,
+	consume func(EvidenceExchange) error,
+) error {
+	if taskID < 0 {
+		return errors.New("invalid task ID")
+	}
+
+	return t.readEvidenceWithOwnership(
+		ctx,
+		taskID,
+		ids,
+		true,
+		consume,
+	)
+}
+
+// readEvidenceWithOwnership validates exchange ownership and reads the
+// evidence while holding the same writer lock.
+func (t *Traffic) readEvidenceWithOwnership(
+	ctx context.Context,
+	taskID int64,
+	ids []string,
+	allowUnowned bool,
+	consume func(EvidenceExchange) error,
+) error {
+	if t == nil || t.db == nil {
+		return errors.New("traffic recording store unavailable")
 	}
 	if consume == nil {
 		return errors.New("evidence consumer is nil")
@@ -113,108 +188,189 @@ func (t *Traffic) ReadEvidenceForTask(
 			return err
 		}
 
-		var one int
+		var owner sql.NullString
+		var incomplete int
+
 		err := t.db.QueryRowContext(
 			ctx,
-			`SELECT 1 FROM exchanges WHERE id=? AND task_id=? AND incomplete=0`,
+			`SELECT task_id, incomplete
+			 FROM exchanges
+			 WHERE id=?`,
 			id,
-			strconv.FormatInt(taskID, 10),
-		).Scan(&one)
+		).Scan(&owner, &incomplete)
 
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf(
-				"traffic %s is not owned by task %d or is incomplete",
-				id,
-				taskID,
-			)
+			return fmt.Errorf("traffic %s does not exist", id)
 		}
 		if err != nil {
 			return fmt.Errorf("validate traffic %s: %w", id, err)
+		}
+
+		if incomplete != 0 {
+			return fmt.Errorf("traffic %s is incomplete", id)
+		}
+
+		unowned := strings.TrimSpace(owner.String) == ""
+		owned := taskID > 0 &&
+			owner.String == strconv.FormatInt(taskID, 10)
+
+		if !owned && !(allowUnowned && unowned) {
+			return fmt.Errorf(
+				"traffic %s is not owned by task %d",
+				id,
+				taskID,
+			)
 		}
 
 		if err := t.readEvidence(id, consume); err != nil {
 			return fmt.Errorf("traffic %s: %w", id, err)
 		}
 	}
+
 	return nil
 }
 
-func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
+func (t *Traffic) readEvidence(
+	id string,
+	consume func(EvidenceExchange) error,
+) error {
 	e := EvidenceExchange{ID: id}
+
 	var legacy string
-	if err := t.db.QueryRow(`SELECT ts,COALESCE(duration_ms,0),url,method,status,content_type,req_len,resp_len,path,COALESCE(tool_use_id,'') FROM exchanges WHERE id=?`, id).
-		Scan(&e.TS, &e.DurationMs, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy, &e.ToolUseID); err != nil {
+	if err := t.db.QueryRow(`
+		SELECT ts,
+		       COALESCE(duration_ms,0),
+		       url,
+		       method,
+		       status,
+		       content_type,
+		       req_len,
+		       resp_len,
+		       path,
+		       COALESCE(tool_use_id,'')
+		FROM exchanges
+		WHERE id=?`,
+		id,
+	).Scan(
+		&e.TS,
+		&e.DurationMs,
+		&e.URL,
+		&e.Method,
+		&e.Status,
+		&e.ContentType,
+		&e.ReqLen,
+		&e.RespLen,
+		&legacy,
+		&e.ToolUseID,
+	); err != nil {
 		return err
 	}
+
 	var req, resp []byte
 	var reqBlob, respBlob sql.NullString
-	err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
-		Scan(&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob)
+
+	err := t.db.QueryRow(`
+		SELECT req_head,
+		       req_body,
+		       req_blob,
+		       resp_head,
+		       resp_body,
+		       resp_blob
+		FROM exchange_bodies
+		WHERE id=?`,
+		id,
+	).Scan(
+		&e.ReqHead,
+		&req,
+		&reqBlob,
+		&e.RespHead,
+		&resp,
+		&respBlob,
+	)
+
 	if errors.Is(err, sql.ErrNoRows) && legacy != "" {
 		if !filepath.IsLocal(legacy) {
 			return errors.New("invalid legacy traffic path")
 		}
+
 		r, err := os.Open(filepath.Join(t.dir, legacy, "request.http"))
 		if err != nil {
 			return err
 		}
 		defer r.Close()
+
 		p, err := os.Open(filepath.Join(t.dir, legacy, "response.http"))
 		if err != nil {
 			return err
 		}
 		defer p.Close()
+
 		e.ReqHead, e.Request, err = splitLegacyEvidence(r)
 		if err != nil {
 			return err
 		}
+
 		e.RespHead, e.Response, err = splitLegacyEvidence(p)
 		if err != nil {
 			return err
 		}
+
 		return consume(e)
 	}
+
 	if err != nil {
 		return err
 	}
+
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)
+
 	if reqBlob.Valid && reqBlob.String != "" {
 		f, _, err := t.Blob(reqBlob.String)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
+
 		e.Request = f
 		e.ReqHash = reqBlob.String
 	}
+
 	if respBlob.Valid && respBlob.String != "" {
 		f, _, err := t.Blob(respBlob.String)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
+
 		e.Response = f
 		e.RespHash = respBlob.String
 	}
+
 	return consume(e)
 }
 
 func splitLegacyEvidence(r io.Reader) (string, io.Reader, error) {
 	b := bufio.NewReader(r)
 	var head strings.Builder
+
 	for {
 		line, err := b.ReadString('\n')
+
 		if line == "\n" || line == "\r\n" {
 			return head.String(), b, nil
 		}
+
 		head.WriteString(line)
+
 		if head.Len() > 1<<20 {
 			return "", nil, errors.New("legacy traffic header too large")
 		}
+
 		if errors.Is(err, io.EOF) {
 			return head.String(), b, nil
 		}
+
 		if err != nil {
 			return "", nil, err
 		}

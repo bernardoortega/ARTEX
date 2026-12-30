@@ -96,7 +96,6 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 		if err = verifyFile(path, hash, n); err != nil {
 			return "", err
 		}
-		// Refresh the grace period for a restored but not-yet-committed body.
 		now := time.Now()
 		return hash, os.Chtimes(path, now, now)
 	} else if !os.IsNotExist(err) {
@@ -181,7 +180,7 @@ func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef,
 			var incomplete int
 			qerr := s.Traffic.DB().QueryRowContext(ctx, `SELECT task_id, incomplete FROM exchanges WHERE id=?`, id).Scan(&owner, &incomplete)
 			if qerr == nil && incomplete == 0 && strings.TrimSpace(owner.String) == "" {
-				continue // operator-selected pre-attribution/panel capture
+				continue
 			}
 			if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
 				return nil, fmt.Errorf("check traffic %s ownership: %w", id, qerr)
@@ -189,7 +188,7 @@ func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef,
 		}
 		return nil, fmt.Errorf("traffic %s does not belong to this task", id)
 	}
-	err = s.Traffic.ReadEvidence(ctx, ids, func(e traffic.EvidenceExchange) error {
+	consume := func(e traffic.EvidenceExchange) error {
 		rh, err := s.writeBody(e.Request, e.ReqLen, e.ReqHash)
 		if err != nil {
 			return err
@@ -198,15 +197,27 @@ func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef,
 		if err != nil {
 			return err
 		}
-		v := db.TrafficEvidenceSnapshot{SourceTrafficID: e.ID, CapturedAt: e.TS, URL: e.URL, Method: e.Method, Status: e.Status, ContentType: e.ContentType,
-			ReqHead: e.ReqHead, RespHead: e.RespHead, ReqHash: rh, RespHash: ph, ReqLen: e.ReqLen, RespLen: e.RespLen}
-		// Raw wire bytes: normalize once here so the ID, the stored row and every
-		// downstream consumer (archive, API responses) all see the same text.
+		v := db.TrafficEvidenceSnapshot{
+			SourceTrafficID: e.ID, CapturedAt: e.TS, URL: e.URL,
+			Method: e.Method, Status: e.Status, ContentType: e.ContentType,
+			ReqHead: e.ReqHead, RespHead: e.RespHead,
+			ReqHash: rh, RespHash: ph, ReqLen: e.ReqLen, RespLen: e.RespLen,
+		}
+
 		v = v.Normalize()
 		v.ID = db.TrafficSnapshotID(v)
 		out = append(out, db.PreparedTrafficEvidence{Ref: byID[e.ID], Snapshot: v})
 		return nil
-	})
+	}
+
+	// Manual/operator-authorized binding may accept exchanges owned by this
+	// task or complete exchanges with no task owner. It must never accept
+	// another task's exchange. Ordinary binding remains strictly task-owned.
+	if allow {
+		err = s.Traffic.ReadEvidenceForTaskOrUnowned(ctx, taskID, ids, consume)
+	} else {
+		err = s.Traffic.ReadEvidenceForTask(ctx, taskID, ids, consume)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +245,7 @@ func (s *Store) prepare(ctx context.Context, taskID int64, refs []db.TrafficRef,
 // planner's finding recorder; a missing capture store is an error, so the
 // proof is refused rather than accepted.
 func (s *Store) TrafficExists(ctx context.Context, trafficID string) (bool, error) {
-	if s == nil {
+	if s == nil || s.Traffic == nil {
 		return false, errors.New("evidence store unavailable")
 	}
 	return s.Traffic.ExchangeExists(ctx, trafficID)
@@ -243,10 +254,24 @@ func (s *Store) TrafficExists(ctx context.Context, trafficID string) (bool, erro
 // TrafficExistsForTask reports whether trafficID exists in the live capture and
 // is owned by taskID. Unowned and cross-task exchanges return false.
 func (s *Store) TrafficExistsForTask(ctx context.Context, taskID int64, trafficID string) (bool, error) {
-	if s == nil {
+	if s == nil || s.Traffic == nil {
 		return false, errors.New("evidence store unavailable")
 	}
 	return s.Traffic.ExchangeExistsForTask(ctx, taskID, trafficID)
+}
+
+// ReadEvidenceForTask reads complete exchanges owned by taskID.
+// Ownership is checked under the same lock as evidence reading.
+func (s *Store) ReadEvidenceForTask(
+	ctx context.Context,
+	taskID int64,
+	ids []string,
+	consume func(traffic.EvidenceExchange) error,
+) error {
+	if s == nil || s.Traffic == nil {
+		return errors.New("evidence store unavailable")
+	}
+	return s.Traffic.ReadEvidenceForTask(ctx, taskID, ids, consume)
 }
 
 func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
