@@ -167,8 +167,14 @@ func TestPolicyEnforcesReadWriteExecute(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(private, "secret")); err != nil || string(b) != "private" {
 		t.Fatalf("baseline private read: %q, %v", b, err)
 	}
-	if err := os.WriteFile(filepath.Join(executable, "probe"), []byte("x"), 0o600); err != nil {
+	writeProbe := filepath.Join(executable, "probe")
+	if err := os.WriteFile(writeProbe, []byte("x"), 0o600); err != nil {
 		t.Fatalf("baseline write next to the executable: %v", err)
+	}
+	if f, err := os.OpenFile(writeProbe, os.O_WRONLY, 0); err != nil {
+		t.Fatalf("baseline open for writing next to the executable: %v", err)
+	} else {
+		f.Close()
 	}
 	for _, path := range []string{executableCopy, readonlyCopy} {
 		if err := runAttachment(path); err != nil {
@@ -302,7 +308,7 @@ func restrictedRole(t *testing.T) {
 	}
 	checkWriteDenied := func(stage string) {
 		t.Helper()
-		f, err := os.OpenFile(attachment, os.O_WRONLY, 0)
+		f, err := os.OpenFile(filepath.Join(root, "executable", "probe"), os.O_WRONLY, 0)
 		if err == nil {
 			f.Close()
 		}
