@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 )
 
 // FindingRecorder is injected by the host; agents never synthesize or copy
@@ -25,10 +26,27 @@ type TrafficCaptureChecker interface {
 // record_coverage uses it so one task cannot cite another task's or unowned
 // traffic as clean-coverage evidence.
 type TaskTrafficCaptureChecker interface {
-	TrafficExistsForTask(ctx context.Context, taskID int64, trafficID string) (bool, error)
+	TrafficExistsForTask(
+		ctx context.Context,
+		taskID int64,
+		trafficID string,
+	) (bool, error)
 }
 
-func (t *ToolSet) SetFindingRecorder(r FindingRecorder)   { t.findingRecorder = r }
-func (w *Worker) SetFindingRecorder(r FindingRecorder)    { w.findingRecorder = r }
-func (p *Planner) SetFindingRecorder(r FindingRecorder)   { p.findingRecorder = r }
-func (m *MainAgent) SetFindingRecorder(r FindingRecorder) { m.findingRecorder = r }
+// TaskTrafficEvidenceReader retrieves complete HTTP exchanges owned by
+// a specific task. Cross-task, unowned and missing exchanges must be rejected.
+type TaskTrafficEvidenceReader interface {
+	ReadEvidenceForTask(
+		ctx context.Context,
+		taskID int64,
+		trafficIDs []string,
+		consume func(traffic.EvidenceExchange) error,
+	) error
+}
+
+func (t *ToolSet) SetFindingRecorder(r FindingRecorder) { t.findingRecorder = r }
+func (w *Worker) SetFindingRecorder(r FindingRecorder)  { w.findingRecorder = r }
+func (p *Planner) SetFindingRecorder(r FindingRecorder) { p.findingRecorder = r }
+func (m *MainAgent) SetFindingRecorder(r FindingRecorder) {
+	m.findingRecorder = r
+}
