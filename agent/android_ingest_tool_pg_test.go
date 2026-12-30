@@ -128,16 +128,16 @@ func TestIngestAndroidSurfacePG(t *testing.T) {
 	if n := count(`SELECT count(*) FROM assets WHERE type='app' AND bundle_id='com.example.lab' AND $1 = ANY(task_ids)`, task.ID); n != 1 {
 		t.Fatalf("app asset count = %d", n)
 	}
-	if n := count(`SELECT count(*) FROM assets WHERE type='subdomain' AND domain='api.example.test'`); n != 1 {
+	if n := count(`SELECT count(*) FROM assets WHERE type='subdomain' AND domain='api.example.test' AND $1 = ANY(task_ids)`, task.ID); n != 1 {
 		t.Fatalf("in-scope host asset count = %d", n)
 	}
-	if n := count(`SELECT count(*) FROM assets WHERE type='endpoint' AND method='UNKNOWN' AND url IN ('https://api.example.test/v1/orders','https://api.example.test/v1/login')`); n != 2 {
+	if n := count(`SELECT count(*) FROM assets WHERE type='endpoint' AND method='UNKNOWN' AND url IN ('https://api.example.test/v1/orders','https://api.example.test/v1/login') AND $1 = ANY(task_ids)`, task.ID); n != 2 {
 		t.Fatalf("in-scope endpoint asset count = %d", n)
 	}
-	if n := count(`SELECT count(*) FROM assets WHERE type='endpoint' AND (url LIKE '%firebaseio%' OR url LIKE '%outside.example.org%')`); n != 0 {
+	if n := count(`SELECT count(*) FROM assets WHERE type='endpoint' AND (url LIKE '%firebaseio%' OR url LIKE '%outside.example.org%') AND $1 = ANY(task_ids)`, task.ID); n != 0 {
 		t.Fatalf("out-of-scope/third-party endpoints became assets: %d", n)
 	}
-	if n := count(`SELECT count(*) FROM assets WHERE domain IN ('firebaseio.com','outside.example.org')`); n != 0 {
+	if n := count(`SELECT count(*) FROM assets WHERE domain IN ('firebaseio.com','outside.example.org') AND $1 = ANY(task_ids)`, task.ID); n != 0 {
 		t.Fatalf("out-of-scope hosts became assets: %d", n)
 	}
 	if n := count(`SELECT count(*) FROM task_scope WHERE task_id=$1 AND domain IN ('firebaseio.com','outside.example.org')`, task.ID); n != 0 {
