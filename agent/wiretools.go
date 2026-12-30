@@ -315,7 +315,14 @@ func recordingWireURL(req wire.RawHTTPRequest, head []byte) string {
 	return base.String()
 }
 
-func recordWireExchange(ctx context.Context, req wire.RawHTTPRequest, res wire.RawHTTPResult, failure string) (string, error) {
+func toolUseIDFromContext(tc *actool.ToolContext) string {
+	if tc == nil {
+		return ""
+	}
+	return strings.TrimSpace(tc.ToolUseID)
+}
+
+func recordWireExchange(ctx context.Context, toolUseID string, req wire.RawHTTPRequest, res wire.RawHTTPResult, failure string) (string, error) {
 	rec := WireRecorderFrom(ctx)
 	if rec == nil {
 		return "", errors.New("wire recorder is not configured for this run")
@@ -348,6 +355,7 @@ func recordWireExchange(ctx context.Context, req wire.RawHTTPRequest, res wire.R
 	incomplete := res.Truncated || wireErr != ""
 	return rec.RecordWireExchange(traffic.WireExchange{
 		TaskID:       wireTaskID(ctx),
+		ToolUseID:    strings.TrimSpace(toolUseID),
 		Method:       method,
 		URL:          recordingWireURL(req, head),
 		Status:       res.StatusCode,
@@ -387,7 +395,7 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(ctx context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var in rawHTTPInput
 			if err := json.Unmarshal(input, &in); err != nil {
 				return actool.Errorf("invalid RawHTTP input: " + err.Error()), nil
@@ -458,7 +466,7 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 					}
 					recErr := ""
 					if len(r.ResponseHead) > 0 && r.StatusCode > 0 {
-						id, rerr := recordWireExchange(ctx, reqs[i], *r, failure)
+						id, rerr := recordWireExchange(ctx, toolUseIDFromContext(tc), reqs[i], *r, failure)
 						if rerr != nil {
 							recErr = rerr.Error()
 							incomplete = true
@@ -551,7 +559,7 @@ func (t *ToolSet) rawHTTPTool() actool.CoreTool {
 			var id string
 			var rerr error
 			if len(res.ResponseHead) > 0 && res.StatusCode > 0 {
-				id, rerr = recordWireExchange(ctx, req, res, failure)
+				id, rerr = recordWireExchange(ctx, toolUseIDFromContext(tc), req, res, failure)
 				if rerr == nil {
 					res.ExchangeID = id
 				}
@@ -637,7 +645,7 @@ func (t *ToolSet) raceHTTPTool() actool.CoreTool {
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
-		Run: func(ctx context.Context, input json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+		Run: func(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var in raceHTTPInput
 			if err := json.Unmarshal(input, &in); err != nil {
 				return actool.Errorf("invalid RaceHTTP input: " + err.Error()), nil
@@ -704,7 +712,7 @@ func (t *ToolSet) raceHTTPTool() actool.CoreTool {
 				if len(a.ResponseHead) == 0 || a.StatusCode == 0 {
 					continue
 				}
-				id, rerr := recordWireExchange(ctx, reqs[i], *a, a.Error)
+				id, rerr := recordWireExchange(ctx, toolUseIDFromContext(tc), reqs[i], *a, a.Error)
 				if rerr != nil {
 					perAttemptRecording[i] = rerr.Error()
 					recordingErrors = append(recordingErrors, fmt.Sprintf("attempt %d: %v", i, rerr))

@@ -2208,6 +2208,70 @@ WHERE exploration_id=$1 AND id=$2 AND `+authoritativeToolResultFilter, s.expID, 
 	return EvidenceLinesIn(detail, quoted) || EvidenceLinesIn(summary, quoted), nil
 }
 
+// PairedToolUseForResult retrieves the exact request associated with a
+// recorded successful tool result. Ambiguous or uncorrelated activity
+// fails closed.
+func (s *ExplorationStore) PairedToolUseForResult(activityID int64) (*Activity, error) {
+	var a Activity
+
+	err := s.db.QueryRow(`
+SELECT u.id,
+       COALESCE(u.worker, ''),
+       COALESCE(u.tool, ''),
+       COALESCE(u.tool_use_id, ''),
+       COALESCE(u.detail, '')
+FROM activity r
+JOIN activity u
+  ON u.exploration_id = r.exploration_id
+ AND u.node_id = r.node_id
+ AND u.worker = r.worker
+ AND u.tool = r.tool
+ AND u.tool_use_id = r.tool_use_id
+ AND u.kind = 'tool_use'
+ AND u.id < r.id
+WHERE r.exploration_id = $1
+  AND r.id = $2
+  AND r.kind = 'tool_result'
+  AND r.is_error = false
+  AND r.node_id IS NOT NULL
+  AND COALESCE(r.worker, '') <> ''
+  AND COALESCE(r.tool, '') <> ''
+  AND COALESCE(r.tool_use_id, '') <> ''
+  AND NOT EXISTS (
+      SELECT 1 FROM activity d
+      WHERE d.exploration_id = u.exploration_id
+        AND d.node_id = u.node_id
+        AND d.worker = u.worker
+        AND d.tool = u.tool
+        AND d.tool_use_id = u.tool_use_id
+        AND d.kind = 'tool_use'
+        AND d.id <> u.id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM activity d
+      WHERE d.exploration_id = r.exploration_id
+        AND d.node_id = r.node_id
+        AND d.worker = r.worker
+        AND d.tool = r.tool
+        AND d.tool_use_id = r.tool_use_id
+        AND d.kind = 'tool_result'
+        AND d.id <> r.id
+  )`, s.expID, activityID).Scan(
+		&a.ID,
+		&a.Worker,
+		&a.Tool,
+		&a.ToolUseID,
+		&a.Detail,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	a.Kind = "tool_use"
+	return &a, nil
+}
+
 // toolInput is the text of a recorded tool call's input.
 type toolInput struct {
 	id   int64

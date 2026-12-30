@@ -18,6 +18,7 @@ import (
 // ambiguous framing stays readable in the SQLite body row.
 type WireExchange struct {
 	TaskID       string
+	ToolUseID    string
 	Method       string
 	URL          string
 	Status       int
@@ -63,6 +64,7 @@ func (t *Traffic) RecordWireExchange(w WireExchange) (string, error) {
 		durationMS = 0
 	}
 	taskID := strings.TrimSpace(w.TaskID)
+	toolUseID := strings.TrimSpace(w.ToolUseID)
 
 	reqHeader := rawHeadHeader(w.RequestHead)
 	respHeader := rawHeadHeader(w.ResponseHead)
@@ -97,6 +99,7 @@ func (t *Traffic) RecordWireExchange(w WireExchange) (string, error) {
 		// current reader and a pre-incomplete-aware reader refuse to treat
 		// its id as task coverage evidence after a rollback.
 		storedTaskID = ""
+		toolUseID = ""
 	}
 	var job *ftsJob
 	tx, err := t.db.Begin()
@@ -114,10 +117,10 @@ func (t *Traffic) RecordWireExchange(w WireExchange) (string, error) {
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return "", fmt.Errorf("clearing rewrite trace: %w", err)
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,duration_ms,incomplete,wire_error)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?)`,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,tool_use_id,duration_ms,incomplete,wire_error)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?)`,
 		id, now.Unix(), u.Hostname(), method, db.TemplatePath(u.EscapedPath()), u.String(), status, contentType,
-		len(w.RequestBody), len(w.ResponseBody), storedTaskID, durationMS, incomplete, wireErr)
+		len(w.RequestBody), len(w.ResponseBody), storedTaskID, toolUseID, durationMS, incomplete, wireErr)
 	if err != nil {
 		return "", fmt.Errorf("writing index: %w", err)
 	}

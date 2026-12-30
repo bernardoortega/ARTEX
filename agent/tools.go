@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/traffic"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -155,6 +156,14 @@ type ToolSet struct {
 	// exists in the live capture store and is owned by taskID (rejecting
 	// unowned and cross-task exchanges).
 	taskTrafficChecker func(ctx context.Context, taskID int64, trafficID string) (bool, error)
+
+	// taskTrafficReader retrieves complete HTTP exchanges owned by taskID.
+	taskTrafficReader func(
+		ctx context.Context,
+		taskID int64,
+		trafficIDs []string,
+		consume func(traffic.EvidenceExchange) error,
+	) error
 	as                 *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs                 *db.CompanyStore // company store (optional)
 	ts                 *db.ExplorationStore
@@ -1692,6 +1701,17 @@ func (t *ToolSet) SetTaskTrafficChecker(fn func(ctx context.Context, taskID int6
 	t.taskTrafficChecker = fn
 }
 
+// SetTaskTrafficReader wires a task-scoped reader used by prove_goal
+// to inspect original captured HTTP request and response evidence.
+func (t *ToolSet) SetTaskTrafficReader(fn func(
+	ctx context.Context,
+	taskID int64,
+	trafficIDs []string,
+	consume func(traffic.EvidenceExchange) error,
+) error) {
+	t.taskTrafficReader = fn
+}
+
 // normalizeOperatorMatchText collapses runs of whitespace and lowercases text
 // so prove_goal can verify that an operator_input fact's summary is contained
 // in its verified human-message evidence without extrapolating new claims.
@@ -2085,6 +2105,7 @@ type factItem struct {
 	IntentID         json.RawMessage       `json:"intent_id"`
 	AssetIDs         []json.RawMessage     `json:"asset_ids"`
 	TestedAssetIDs   []json.RawMessage     `json:"tested_asset_ids"`
+	TrafficIDs       []string              `json:"traffic_ids"`
 }
 
 // Fact sources (#124, F4): where a fact's content came from, as declared by the
@@ -2233,7 +2254,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	return id, err
 }
 
-func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64) (int64, factNegationAudit, error) {
+func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64, trafficIDs ...[]string) (int64, factNegationAudit, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, factNegationAudit{}, fmt.Errorf("summary must not be empty: every fact, including each batch item, requires its own one-sentence summary")
 	}
@@ -2308,6 +2329,9 @@ func (t *ToolSet) recordOneFactWithAudit(it factItem, defaultIntent int64) (int6
 		confidence = "observed"
 	}
 	payload := map[string]any{"summary": it.Summary, "source": source, "provenance": prov}
+	if len(trafficIDs) > 0 && len(trafficIDs[0]) > 0 {
+		payload["traffic_ids"] = append([]string(nil), trafficIDs[0]...)
+	}
 	if it.Outcome != "" && it.Outcome != "verified" && it.Outcome != "negative" && it.Outcome != "blocked" && it.Outcome != "incomplete" {
 		return 0, factNegationAudit{}, fmt.Errorf("invalid fact outcome")
 	}
@@ -2407,6 +2431,43 @@ func (t *ToolSet) runningIntent() int64 {
 	return node.ID
 }
 
+func (t *ToolSet) validateFactTrafficIDs(
+	ctx context.Context,
+	trafficIDs []string,
+) ([]string, error) {
+	if len(trafficIDs) == 0 {
+		return nil, nil
+	}
+	if t.taskID <= 0 {
+		return nil, fmt.Errorf("cannot associate traffic with a fact without a valid task ID")
+	}
+	if t.taskTrafficChecker == nil {
+		return nil, fmt.Errorf("traffic ownership checker is unavailable; fact was not saved")
+	}
+
+	seen := make(map[string]bool, len(trafficIDs))
+	validated := make([]string, 0, len(trafficIDs))
+	for _, id := range trafficIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil, fmt.Errorf("traffic_ids must not contain empty IDs")
+		}
+		if seen[id] {
+			continue
+		}
+		ok, err := t.taskTrafficChecker(ctx, t.taskID, id)
+		if err != nil {
+			return nil, fmt.Errorf("could not verify traffic ID %q: %w", id, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("traffic ID %q does not belong to this task or does not exist", id)
+		}
+		seen[id] = true
+		validated = append(validated, id)
+	}
+	return validated, nil
+}
+
 func (t *ToolSet) recordFact() actool.CoreTool {
 	return t.writeExpToolRaw("record_fact", "Write an exploration [fact/conclusion] into the exploration graph, linked to the intent that produced it (intent_id). Used to record exploration results — both [positive conclusions] like fingerprinting/enumeration, and [negative conclusions] like 'port closed'/'parameter not injectable'/'no login entry found'.\n"+
 		"⚠️Multiple observations from one exploration must be [consolidated into ONE fact], not split into many; whenever they can be merged into one fact, use one: summary = a one-sentence summary of this conclusion, detail = the related details (may contain multiple concrete items). Example: a fingerprinting intent → one fact {summary:'identified the tech stack and response characteristics of site X', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}, rather than one fact each for status code, fingerprint, and title. One intent usually produces exactly one fact; splitting too finely bloats the graph endlessly.\n"+
@@ -2419,7 +2480,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"  · **Negative conclusions** (not injectable / port closed / no entry found / 403 denied, etc.) state only \"observation + tentative reading\" — state what you actually saw, set outcome=\"negative\", and fill observation_scope ({host, path, method, actor, status_code, untested_dimensions}) so a single-actor or single-method failure is never misread as closing untested identities or methods; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen."+
 		recordFactContractNote,
 		recordFactSchema(),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			a, batch, err := decodeRecordFactInput(in)
 			if err != nil {
 				return actool.Errorf("invalid record_fact input: " + err.Error() + "; no facts were written"), nil
@@ -2447,7 +2508,12 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 						continue
 					}
 				}
-				id, negAudit, err := t.recordOneFactWithAudit(it, defaultIntent)
+				trafficIDs, err := t.validateFactTrafficIDs(ctx, it.TrafficIDs)
+				if err != nil {
+					errs[strconv.Itoa(i)] = err.Error()
+					continue
+				}
+				id, negAudit, err := t.recordOneFactWithAudit(it, defaultIntent, trafficIDs)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue

@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
   resp_len     INTEGER,
   path         TEXT,
   task_id      TEXT NOT NULL DEFAULT '',
+  tool_use_id  TEXT NOT NULL DEFAULT '',
   duration_ms  INTEGER NOT NULL DEFAULT 0,
   incomplete   INTEGER NOT NULL DEFAULT 0,
   wire_error   TEXT NOT NULL DEFAULT ''
@@ -533,6 +534,9 @@ func (t *Traffic) initIndex() error {
 	if err := ensureExchangesTaskIDColumn(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureExchangesToolUseIDColumn(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureExchangesDurationColumn(ctx, conn); err != nil {
 		return err
 	}
@@ -644,6 +648,39 @@ func ensureExchangesTaskIDColumn(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	return nil
+}
+
+// ensureExchangesToolUseIDColumn adds exact Norma invocation correlation to
+// existing traffic indexes. Historical exchanges retain an empty ID and cannot
+// be used as invocation-correlated proof.
+func ensureExchangesToolUseIDColumn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchanges)`)
+	if err != nil {
+		return err
+	}
+	has := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "tool_use_id" {
+			has = true
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !has {
+		_, err = conn.ExecContext(ctx, `ALTER TABLE exchanges ADD COLUMN tool_use_id TEXT NOT NULL DEFAULT ''`)
+	}
+	return err
 }
 
 // ensureExchangesDurationColumn adds the duration_ms column to indexes created
