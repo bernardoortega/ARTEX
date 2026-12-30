@@ -280,10 +280,12 @@ func taskSandboxRunInfoChecked(pg *db.DB, dataDir, taskID string) (agent.Sandbox
 				continue
 			}
 			switch r.Kind {
-			case "exact_domain", "domain_suffix":
+			case "exact_domain", "domain_suffix", "fuzzy_domain":
 				addDom(r.Pattern)
 			case "cidr", "exact_ip":
 				addCIDR(r.Pattern)
+			default:
+				log.Printf("[sandbox] task %d: allow rule kind=%q not handled for egress scope", tid, r.Kind)
 			}
 		}
 		for _, r := range block {

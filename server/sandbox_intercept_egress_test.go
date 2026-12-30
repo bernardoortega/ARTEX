@@ -36,6 +36,14 @@ func TestSandboxEgressFromTaskAllowRules(t *testing.T) {
 			rule("allow", "exact_ip", "10.20.30.40", true),
 			rule("allow", "cidr", "198.51.100.0/24", true),
 			rule("allow", "exact_domain", allowedDom, true),
+
+			// Fuzzy-domain allow rules.
+			rule("allow", "fuzzy_domain", ".gov.cn", true),
+			rule("allow", "fuzzy_domain", ".disabled.gov.cn", false),
+
+			// Exact URL must not become a domain-wide grant.
+			rule("allow", "exact_url", "https://url-only.example:8443/", true),
+
 			rule("allow", "exact_ip", "10.20.30.41", false), // disabled
 			rule("block", "exact_ip", "10.20.30.42", true),  // a block rule grants nothing
 		},
@@ -58,6 +66,15 @@ func TestSandboxEgressFromTaskAllowRules(t *testing.T) {
 	}
 	if !scopeHas(info.ScopeDomains, allowedDom) {
 		t.Fatalf("allow rule %s missing from ScopeDomains=%v", allowedDom, info.ScopeDomains)
+	}
+	if !scopeHas(info.ScopeDomains, "gov.cn") {
+		t.Fatalf("fuzzy_domain allow rule missing from ScopeDomains=%v", info.ScopeDomains)
+	}
+	if scopeHas(info.ScopeDomains, "disabled.gov.cn") {
+		t.Fatalf("disabled fuzzy_domain reached ScopeDomains=%v", info.ScopeDomains)
+	}
+	if scopeHas(info.ScopeDomains, "url-only.example") {
+		t.Fatalf("exact_url unexpectedly reached ScopeDomains=%v", info.ScopeDomains)
 	}
 
 	// The egress policy reads the bare address as a host prefix: the private
