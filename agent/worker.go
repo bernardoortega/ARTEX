@@ -713,6 +713,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if c, ok := w.findingRecorder.(TaskTrafficCaptureChecker); ok {
 		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)
 	}
+	if r, ok := w.findingRecorder.(TaskTrafficEvidenceReader); ok {
+		tsx.SetTaskTrafficReader(r.ReadEvidenceForTask)
+	}
 	tsx.SetTriageClient(w.triage)
 	tsx.SetTaskID(taskID)
 	tsx.SetStatefulGuard(intercept.StatefulGuardFromContext(ctx))
@@ -973,5 +976,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	writes := tsx.Writes()
+	// A normal autonomous completion with no graph writes may have performed
+	// one complete RawHTTP GET/HEAD but failed to persist its observation.
+	// Recover only that narrow case; never retry probes or settle budget,
+	// timeout, cancellation, operator-chat, or errored runs.
+	if reason == harness.ReasonCompleted && err == nil && writes.Total() == 0 &&
+		message == "" && requestID == "" && ctx.Err() == nil {
+		w.recoverNoWriteRawHTTPFact(ctx, taskID, ts, intent.ID, tsx, emitWrap)
+	}
 	return reason, tsx.Writes(), err
 }

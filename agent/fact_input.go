@@ -50,14 +50,22 @@ func factItemSchema() map[string]any {
 		"revisit_condition": str("Concrete external prerequisite needed to revisit blocked work."),
 		"test_dimension":    str("Specific dimension actually tested."),
 		"observation_scope": factObservationScopeSchema(),
-		"summary":           str("Required: a non-empty one-sentence summary of this conclusion."),
-		"intent_id":         idp("The intent that produced this fact. Omit it to link the fact to the intent this worker is running; a batch may name a different intent per item."),
-		"detail":            str("Details of this fact, including all related observations."),
-		"evidence":          str("One line of key evidence: the most proving output lines, copied verbatim from one tool output. Put the command and longer output in detail."),
-		"confidence":        str("observed (seen directly in output) | inferred (inferred from phenomena). Label negative conclusions honestly."),
-		"source":            map[string]any{"type": "string", "enum": factSources, "description": "where the content came from: target_response | tool_output | third_party_intel | operator_input | inference (default when omitted)"},
-		"asset_ids":         map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Asset IDs explicitly involved in this fact. Use asset_ids as the canonical field; tested_asset_ids is accepted as an alias. If both are provided, they must name the same set. Do not infer IDs from the intent."},
-		"tested_asset_ids":  map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Compatibility alias for asset_ids, not an additional list. When both are provided their sets must match. Only include assets actually involved in this conclusion."},
+		"traffic_ids": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":      "string",
+				"minLength": 1,
+			},
+			"description": "Exact captured HTTP traffic IDs supporting this fact. Only cite traffic from the current task. IDs associate the fact with observations; they do not independently prove the conclusion.",
+		},
+		"summary":          str("Required: a non-empty one-sentence summary of this conclusion."),
+		"intent_id":        idp("The intent that produced this fact. Omit it to link the fact to the intent this worker is running; a batch may name a different intent per item."),
+		"detail":           str("Details of this fact, including all related observations."),
+		"evidence":         str("One line of key evidence: the most proving output lines, copied verbatim from one tool output. Put the command and longer output in detail."),
+		"confidence":       str("observed (seen directly in output) | inferred (inferred from phenomena). Label negative conclusions honestly."),
+		"source":           map[string]any{"type": "string", "enum": factSources, "description": "where the content came from: target_response | tool_output | third_party_intel | operator_input | inference (default when omitted)"},
+		"asset_ids":        map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Asset IDs explicitly involved in this fact. Use asset_ids as the canonical field; tested_asset_ids is accepted as an alias. If both are provided, they must name the same set. Do not infer IDs from the intent."},
+		"tested_asset_ids": map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Compatibility alias for asset_ids, not an additional list. When both are provided their sets must match. Only include assets actually involved in this conclusion."},
 	}, "summary")
 	summary := schema["properties"].(map[string]any)["summary"].(map[string]any)
 	summary["minLength"] = 1
@@ -207,7 +215,7 @@ func exactFactFields(in json.RawMessage, topLevel bool) (map[string]json.RawMess
 	}
 	for name, raw := range fields {
 		switch name {
-		case "summary", "detail", "evidence", "confidence", "source", "intent_id", "asset_ids", "tested_asset_ids", "outcome", "checkpoint", "revisit_condition", "test_dimension":
+		case "summary", "detail", "evidence", "confidence", "source", "intent_id", "asset_ids", "tested_asset_ids", "traffic_ids", "outcome", "checkpoint", "revisit_condition", "test_dimension":
 		case "observation_scope":
 			if err := exactObservationScopeFields(raw); err != nil {
 				return nil, err
